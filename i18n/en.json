@@ -1,3 +1,13 @@
 {
-  "allResolutions": "All resolutions"
+  "allResolutions": "All resolutions",
+  "keepChanges": "Keep changes",
+  "revert": "Revert",
+  "confirmResolution": "Keep these display settings? Reverting in %1 seconds.",
+  "preview.applying": "Applying display settings\u2026",
+  "preview.saving": "Keeping display settings\u2026",
+  "preview.reverting": "Restoring previous settings\u2026",
+  "preview.kept": "Display settings kept.",
+  "preview.reverted": "Previous display settings restored.",
+  "preview.error": "Could not apply display settings.",
+  "preview.restore-error": "Could not restore display settings. Check your monitor configuration."
 }

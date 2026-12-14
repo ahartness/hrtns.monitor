@@ -236,6 +236,7 @@ Panel {
   }
 
   readonly property var visibleSections: {
+    if (previewState === "pending") return ["confirmation"]
     var list = []
     if (segments.length > 1) list.push("displays")
     if (currentBrightness >= 0) list.push("brightness")
@@ -255,6 +256,7 @@ Panel {
     if (section === "resolution") return current ? current.resolutions.length : 0
     if (section === "refresh") return current ? current.refreshes.length : 0
     if (section === "mirror") return mirrorModes.length
+    if (section === "confirmation") return 2
     if (section === "allresolutions") return 1
     if (section === "layout") return 1
     return 0  // sliders: only the sentinel at -1
@@ -291,7 +293,10 @@ Panel {
   // h/l: a slider moves, the picker shows the next display and a row of pills
   // walks its pills. The layout takes ctrl+h/l instead, like ctrl+j/k.
   function moveCursorH(delta) {
-    if (focusSection === "brightness") {
+    if (resolutionPreview.running && previewState !== "pending") return
+    if (focusSection === "confirmation") {
+      selectedIndex = Math.max(0, Math.min(1, selectedIndex + delta))
+    } else if (focusSection === "brightness") {
       if (current) adjustBrightness(current.name, delta * 5)
     } else if (focusSection === "textsize") {
       adjustTextSize(delta)
@@ -305,6 +310,11 @@ Panel {
   }
 
   function activateCursor() {
+    if (resolutionPreview.running && previewState !== "pending") return
+    if (focusSection === "confirmation") {
+      finishPreview(selectedIndex === 0)
+      return
+    }
     if (focusSection === "mirror" && selectedIndex >= 0 && selectedIndex < mirrorModes.length) {
       setMirror(mirrorModes[selectedIndex] === "mirror")
       return
@@ -484,6 +494,7 @@ Panel {
   property bool rereadState: false
 
   function runAction(command) {
+    if (resolutionPreview.running) return
     if (actionBusy) {
       queuedActions = queuedActions.concat([{ command: command }])
       return
@@ -533,7 +544,11 @@ Panel {
   }
 
   function setResolution(name, resolution) {
-    runAction(["omarchy-hyprland-monitor-resolution", "--monitor", name, resolution])
+    if (actionBusy || resolutionPreview.running) return
+    previewState = "applying"
+    previewSeconds = 15
+    resolutionPreview.command = ["python3", Qt.resolvedUrl("resolution-preview.py").toString().replace("file://", ""), name, resolution]
+    resolutionPreview.running = true
   }
 
   function setMirror(enabled) {
@@ -604,6 +619,7 @@ Panel {
   // leaves everything where it was. Behind another command it waits its turn
   // and is worked out again then, from the sizes that command left.
   function applyLayout(place) {
+    if (resolutionPreview.running) return
     var rects = place()
     if (!rects || Model.sameLayout(rects, Model.normalizeLayout(Model.copyRects(layoutRects)))) return
     pendingRects = rects
@@ -793,6 +809,46 @@ Panel {
     }
   }
 
+  property string previewState: ""
+  property int previewSeconds: 15
+  function finishPreview(keep) {
+    if (previewState !== "pending") return
+    previewState = keep ? "saving" : "reverting"
+    previewCountdown.stop()
+    resolutionPreview.write(keep ? "keep\n" : "revert\n")
+  }
+  Timer {
+    id: previewCountdown
+    interval: 1000
+    repeat: true
+    onTriggered: root.previewSeconds = Math.max(0, root.previewSeconds - 1)
+  }
+  Process {
+    id: resolutionPreview
+    stdinEnabled: true
+    stdout: SplitParser {
+      onRead: function(data) {
+        var status
+        try { status = JSON.parse(data) } catch (e) { return }
+        root.previewState = status.state
+        if (status.state === "pending") {
+          root.previewSeconds = status.seconds
+          previewCountdown.restart()
+          root.focusSection = "confirmation"
+          root.selectedIndex = 0
+          root.cursorActive = true
+          if (panel.loadedContent) panel.loadedContent.scrollArea.contentItem.contentY = 0
+        } else previewCountdown.stop()
+        root.refresh()
+      }
+    }
+    onExited: function(exitCode) {
+      previewCountdown.stop()
+      if (root.previewState === "pending" || root.previewState === "applying") root.previewState = "error"
+      root.refresh()
+    }
+  }
+
   // Applies text size via the CLI, which rewrites the shell override file;
   // Style picks the new base-size up through its own file watch, so there's
   // nothing to refresh here.
@@ -874,6 +930,7 @@ Panel {
       onReorderRequested: function(dy) { root.placeShown(dy < 0 ? "above" : "below") }
       onReorderSidewaysRequested: function(dx) { root.placeShown(dx < 0 ? "left" : "right") }
       onTextKey: function(t) {
+        if (resolutionPreview.running) return
         if ((t === "r" || t === "R") && root.rotateMenuName === "") root.openRotateMenuForShown()
       }
       implicitHeight: panelColumn.implicitHeight
@@ -894,7 +951,8 @@ Panel {
       }
       // Esc closes the rotate menu first, then the panel.
       onCloseRequested: {
-        if (root.rotateMenuName !== "") root.closeRotateMenu()
+        if (root.previewState === "pending") root.finishPreview(false)
+        else if (root.rotateMenuName !== "") root.closeRotateMenu()
         else root.close()
       }
       onTabRequested: function(direction) { root.switchPanel(direction) }
@@ -921,6 +979,48 @@ Panel {
           // padded by the room around that track, so every section shows the
           // same gap above and below what's drawn.
           readonly property real sliderInset: Math.round((textSizeRow.height - textSizeSlider.trackHeight) / 2)
+
+          Column {
+            width: parent.width
+            visible: root.previewState !== ""
+            spacing: Style.spacing.sm
+            Text {
+              width: parent.width
+              textFormat: Text.PlainText
+              wrapMode: Text.WordWrap
+              text: root.previewState === "pending"
+                ? strings.t("confirmResolution").arg(Commons.I18n.formatNumber(root.previewSeconds))
+                : strings.t("preview." + root.previewState)
+              color: root.bar.foreground
+              font.family: root.bar.fontFamily
+              font.pixelSize: Style.font.body
+            }
+            Row {
+              visible: root.previewState === "pending"
+              spacing: Style.spacing.sm
+              Button {
+                text: strings.t("keepChanges")
+                foreground: root.bar.foreground
+                fontFamily: root.bar.fontFamily
+                hasCursor: root.cursorActive && root.focusSection === "confirmation" && root.selectedIndex === 0
+                onHovered: function(h) { if (h) root.pointAt("confirmation", 0) }
+                onClicked: root.finishPreview(true)
+              }
+              Button {
+                text: strings.t("revert")
+                foreground: root.bar.foreground
+                fontFamily: root.bar.fontFamily
+                hasCursor: root.cursorActive && root.focusSection === "confirmation" && root.selectedIndex === 1
+                onHovered: function(h) { if (h) root.pointAt("confirmation", 1) }
+                onClicked: root.finishPreview(false)
+              }
+            }
+          }
+
+          Column {
+            width: parent.width
+            spacing: panelColumn.spacing
+            enabled: !resolutionPreview.running
 
           // ---------- Hero: the shown display, and the picker ----------
           Item {
@@ -1265,7 +1365,7 @@ Panel {
                 }
               }
             }
-            Dropdown {
+            SearchableDropdown {
               id: allResolutionDropdown
               width: parent.width
               label: strings.t("allResolutions")
@@ -1437,6 +1537,8 @@ Panel {
             }
           }
         }
+      }
+
       }
 
       // The layout map's right-click menu sits over the scrolling content, so
